@@ -62,22 +62,34 @@ $script:utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # repo folder) and still manage the real provisioning scripts.
 $script:settingsPath = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'model_manager_settings.json' } else { 'model_manager_settings.json' }
 
-function Get-SavedScriptsDir {
-    if (-not ([System.IO.File]::Exists($script:settingsPath))) { return '' }
+function Get-SavedSettings {
+    if (-not ([System.IO.File]::Exists($script:settingsPath))) { return @{} }
     try {
         $raw = Get-Content -Raw -LiteralPath $script:settingsPath | ConvertFrom-Json
-        return [string]$raw.scriptsDir
+        return $raw
     }
     catch {
         Write-Warning "Could not read $script:settingsPath : $($_.Exception.Message)"
-        return ''
+        return @{}
     }
 }
 
-function Save-ScriptsDir {
-    param([string]$Dir)
-    $obj = [ordered]@{ scriptsDir = [string]$Dir }
+function Save-Settings {
+    param([string]$ScriptsDir, [string]$SshHost)
+    $obj = [ordered]@{ scriptsDir = [string]$ScriptsDir; sshHost = [string]$SshHost }
     [System.IO.File]::WriteAllText($script:settingsPath, ($obj | ConvertTo-Json), $script:utf8NoBom)
+}
+
+function Get-SavedScriptsDir {
+    $s = Get-SavedSettings
+    if ($s.scriptsDir) { return [string]$s.scriptsDir }
+    return ''
+}
+
+function Get-SavedSshHost {
+    $s = Get-SavedSettings
+    if ($s.sshHost) { return [string]$s.sshHost }
+    return ''
 }
 
 # Precedence: -ScriptsDir parameter > config file > folder of this script.
@@ -910,6 +922,14 @@ $script:htmlTemplate = @'
   a{color:var(--accent);text-decoration:none}
   a:hover{text-decoration:underline}
   .empty{color:var(--muted);padding:26px;text-align:center}
+  #menuView{padding:10px 0}
+  .script-card{display:inline-block;width:220px;margin:8px;padding:14px 16px;background:var(--surface);border:1px solid var(--border);border-radius:8px;cursor:pointer;vertical-align:top;transition:box-shadow .12s}
+  .script-card:hover{border-color:var(--accent);box-shadow:0 2px 8px rgba(0,0,0,.08)}
+  .script-card .sc-name{font-weight:600;font-size:14px}
+  .script-card .sc-hint{color:var(--muted);font-size:12px;margin-top:4px}
+  .ssh-ok{color:#16a34a;font-weight:600;font-size:14px}
+  .ssh-miss{color:#dc2626;font-weight:600;font-size:14px}
+  .ssh-unk{color:var(--muted);font-size:12px}
   details.log{margin:10px 18px 20px;color:var(--muted);font-size:12px}
   details.log pre{white-space:pre-wrap;margin:6px 0 0;max-height:180px;overflow:auto;font-family:Consolas,monospace}
   .modal{position:fixed;inset:0;background:rgba(15,18,22,.45);display:flex;align-items:center;justify-content:center;z-index:10}
@@ -931,6 +951,7 @@ $script:htmlTemplate = @'
 <header>
   <h1>Model Manager</h1>
   <span class="hint" id="hint">loading…</span>
+  <button class="btn" id="btnBack" style="display:none">← Scripts</button>
   <button class="btn" id="btnFolder" style="margin-left:auto">Folder</button>
   <select id="scriptSel"></select>
 </header>
@@ -938,13 +959,20 @@ $script:htmlTemplate = @'
   <button class="btn" id="btnCheck">Check new versions</button>
   <button class="btn" id="btnAdd">Add model</button>
   <button class="btn" id="btnSort"></button>
+  <button class="btn" id="btnSshCheck" title="Check which files exist on the server via SSH">SSH check</button>
+  <button class="btn" id="btnSshInstall" title="Upload and run the script on the server to install missing files">Install missing</button>
   <button class="btn" id="btnSave" style="margin-left:auto">Save to git</button>
 </div>
 <div class="warnings" id="warnings"></div>
-<main><table id="tbl">
-  <thead><tr><th>Source</th><th>Model / description</th><th>Target dir</th><th>Version</th><th>Link</th><th></th></tr></thead>
+<main>
+<div id="menuView" style="display:none">
+  <div id="scriptList"></div>
+</div>
+<table id="tbl">
+  <thead><tr><th>Source</th><th>Model / description</th><th>Target dir</th><th>On server</th><th>Version</th><th>Link</th><th></th></tr></thead>
   <tbody id="tbody"></tbody>
-</table></main>
+</table>
+</main>
 <details class="log"><summary>Server log</summary><pre id="log"></pre></details>
 
 <div class="modal hidden" id="modal">
@@ -977,6 +1005,8 @@ $script:htmlTemplate = @'
     <p class="hint-text" id="curDir"></p>
     <label>Folder containing your *.sh provision scripts</label>
     <input id="newDir" placeholder="E:\path\to\your\provision-scripts">
+    <label>SSH host (for server sync)</label>
+    <input id="newSshHost" placeholder="user@host or user@host:port">
     <div class="modal-actions">
       <button class="btn" id="btnDirCancel">Cancel</button>
       <button class="btn primary" id="btnDirSave">Save</button>
@@ -995,6 +1025,7 @@ let currentScript = null;
 let resolveResult = null;
 let chosenFile = null;
 let scriptsDir = '';
+let sshHost = '';
 
 function esc(s){
   let t = String(s == null ? '' : s);
@@ -1044,6 +1075,14 @@ function badge(cls, text, href){
     : '<span class="badge ' + cls + '">' + inner + '</span>';
 }
 
+function sshStatusIcon(m){
+  if (!sshHost) return '';
+  const st = m.sshStatus;
+  if (st === 'present') return '<span class="ssh-ok">✓</span>';
+  if (st === 'missing') return '<span class="ssh-miss">✗</span>';
+  return '<span class="ssh-unk">—</span>';
+}
+
 function versionCell(m){
   if (m.source !== 'civitai' || !m.active) return '<span class="b-dash">—</span>';
   if (m.kind === 'civitai-model'){
@@ -1074,10 +1113,38 @@ function sortedModels(){
   return arr;
 }
 
+function showScriptsMenu(scripts){
+  const main = document.querySelector('main');
+  const tbl = document.getElementById('tbl');
+  tbl.style.display = 'none';
+  document.getElementById('menuView').style.display = 'block';
+  const list = document.getElementById('scriptList');
+  list.innerHTML = scripts.map(s =>
+    '<div class="script-card" data-script="' + esc(s) + '">' +
+      '<div class="sc-name">' + esc(s) + '</div>' +
+      '<div class="sc-hint">click to manage models</div>' +
+    '</div>'
+  ).join('');
+  document.getElementById('tbl').style.display = 'none';
+  document.querySelector('.toolbar').style.display = 'none';
+  document.getElementById('hint').textContent = 'Select a script to manage';
+}
+
+function enterScript(script){
+  document.getElementById('menuView').style.display = 'none';
+  document.getElementById('tbl').style.display = '';
+  document.querySelector('.toolbar').style.display = '';
+  document.getElementById('btnBack').style.display = '';
+  document.getElementById('scriptSel').value = script;
+  currentScript = script;
+  loadModels(script).catch(showErr);
+  $('#btnCheck').click();   // auto version check when entering a script
+}
+
 function render(){
   const tbody = $('#tbody');
   if (!models.length){
-    tbody.innerHTML = '<tr><td colspan="6"><div class="empty">No model download calls found in this script.</div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7"><div class="empty">No model download calls found in this script.</div></td></tr>';
   } else {
     tbody.innerHTML = sortedModels().map(m => {
       const src = m.source === 'civitai' ? badge('b-civ','Civitai') : badge('b-hf','HF');
@@ -1098,6 +1165,7 @@ function render(){
         + '<td>' + src + off + '</td>'
         + '<td><div>' + line1 + '</div>' + line2 + '</td>'
         + '<td class="mono dir-cell" data-ls="' + m.lineStart + '" data-le="' + m.lineEnd + '" title="Click to edit target dir" style="cursor:pointer;text-decoration:underline dotted transparent;text-underline-offset:3px">' + esc(m.dir || '') + '</td>'
+        + '<td style="text-align:center">' + sshStatusIcon(m) + '</td>'
         + '<td>' + versionCell(m) + '</td>'
         + '<td>' + link + '</td>'
         + '<td style="white-space:nowrap">' + toggle + del + '</td>'
@@ -1172,6 +1240,7 @@ async function init(){
   const sel = $('#scriptSel');
   sel.innerHTML = (S.scripts || []).map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
   scriptsDir = S.scriptsDir || '';
+  sshHost = S.sshHost || '';
   $('#btnFolder').title = scriptsDir || 'Set the scripts folder';
   $('#log').textContent = S.logText || '';
   if (!(S.scripts || []).length){
@@ -1180,9 +1249,9 @@ async function init(){
       : 'no *.sh scripts found in ' + 'the scripts folder';
     return;
   }
+  // show scripts menu — user clicks a card to enter a script
+  showScriptsMenu(S.scripts);
   sel.addEventListener('change', () => loadModels(sel.value).catch(showErr));
-  await loadModels(sel.value).catch(showErr);
-  $('#btnCheck').click();   // automatic version check at startup
 }
 
 function refreshSortBtn(){
@@ -1195,9 +1264,24 @@ $('#btnSort').addEventListener('click', () => {
 });
 refreshSortBtn();
 
+$('#btnBack').addEventListener('click', () => {
+  document.getElementById('menuView').style.display = '';
+  document.getElementById('tbl').style.display = 'none';
+  document.querySelector('.toolbar').style.display = 'none';
+  document.getElementById('btnBack').style.display = 'none';
+  $('#hint').textContent = 'Select a script to manage';
+});
+
+document.getElementById('scriptList').addEventListener('click', ev => {
+  const card = ev.target.closest('.script-card');
+  if (!card) return;
+  enterScript(card.dataset.script);
+});
+
 $('#btnFolder').addEventListener('click', () => {
   $('#curDir').textContent = scriptsDir ? 'Current: ' + scriptsDir : 'No folder configured.';
   $('#newDir').value = scriptsDir;
+  $('#newSshHost').value = sshHost;
   $('#dirError').textContent = '';
   $('#dirModal').classList.remove('hidden');
   $('#newDir').focus();
@@ -1206,12 +1290,18 @@ $('#btnDirCancel').addEventListener('click', () => $('#dirModal').classList.add(
 
 $('#btnDirSave').addEventListener('click', async () => {
   const dir = $('#newDir').value.trim();
+  const newSsh = $('#newSshHost').value.trim();
   $('#dirError').textContent = '';
   if (!dir){ $('#dirError').textContent = 'Enter a folder path.'; return; }
   try {
     const r = await api('/api/set-dir', {method:'POST', body:{dir: dir}});
     scriptsDir = r.scriptsDir || dir;
     $('#btnFolder').title = scriptsDir;
+    // save SSH host separately
+    if (newSsh !== sshHost){
+      const sr = await api('/api/ssh-save', {method:'POST', body:{sshHost: newSsh}});
+      sshHost = sr.sshHost || newSsh;
+    }
     $('#dirModal').classList.add('hidden');
     const sel = $('#scriptSel');
     sel.innerHTML = (r.scripts || []).map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
@@ -1267,6 +1357,37 @@ $('#tbody').addEventListener('click', async ev => {
     models = r.models || [];
     render();
   } catch (e){ showErr(e); }
+});
+
+$('#btnSshCheck').addEventListener('click', async () => {
+  if (!currentScript) return;
+  const btn = $('#btnSshCheck');
+  btn.disabled = true; const old = btn.textContent; btn.textContent = 'Checking…';
+  try {
+    const r = await api('/api/ssh-check', {method:'POST', body:{script: currentScript}});
+    models = r.models || [];
+    render();
+    $('#hint').textContent = 'SSH check done — ✓ present, ✗ missing';
+  } catch (e){ showErr(e); }
+  btn.disabled = false; btn.textContent = old;
+});
+
+$('#btnSshInstall').addEventListener('click', async () => {
+  if (!currentScript) return;
+  if (!confirm('Upload and run the script on the SSH server to install missing models? This may take a while.')) return;
+  const btn = $('#btnSshInstall');
+  btn.disabled = true; const old = btn.textContent; btn.textContent = 'Installing…';
+  try {
+    const r = await api('/api/ssh-install', {method:'POST', body:{script: currentScript}});
+    document.querySelector('details.log').open = true;
+    if (r.logText) $('#log').textContent = r.logText;
+    // re-check after install
+    const r2 = await api('/api/ssh-check', {method:'POST', body:{script: currentScript}});
+    models = r2.models || [];
+    render();
+    $('#hint').textContent = r.ok ? 'Install completed' : 'Install had errors — see log';
+  } catch (e){ showErr(e); }
+  btn.disabled = false; btn.textContent = old;
 });
 
 $('#btnSave').addEventListener('click', async () => {
@@ -1491,6 +1612,7 @@ while ($listener.IsListening) {
                     scripts    = $scripts
                     current    = $null
                     scriptsDir = $script:ScriptsDir
+                    sshHost    = (Get-SavedSshHost)
                     dirError   = $dirError
                     logText    = (Get-LogTailText)
                 }
@@ -1508,12 +1630,65 @@ while ($listener.IsListening) {
                 catch {
                     throw "Cannot list scripts in ${full}: $($_.Exception.Message)"
                 }
-                Save-ScriptsDir $full
+                Save-Settings -ScriptsDir $full -SshHost (Get-SavedSshHost)
                 $script:ScriptsDir = $full
                 $script:civitaiCache = @{}
                 $script:backedUp = @{}
                 Add-Log "Scripts folder set to $full ($($scripts.Count) script$(if ($scripts.Count -ne 1) { 's' }) found)"
                 Send-Json $ctx @{ ok = $true; scripts = $scripts; scriptsDir = $full; logText = (Get-LogTailText) }
+            }
+            '/api/ssh-save' {
+                $hostVal = ([string]$body['sshHost']).Trim()
+                Save-Settings -ScriptsDir $script:ScriptsDir -SshHost $hostVal
+                Add-Log "SSH host set to '$hostVal'"
+                Send-Json $ctx @{ ok = $true; sshHost = $hostVal; logText = (Get-LogTailText) }
+            }
+            '/api/ssh-check' {
+                $name = [string]$body['script']
+                $p = Resolve-ScriptPath $name
+                $models, $null = Get-ScriptModels $p
+                $sshHost = Get-SavedSshHost
+                if ([string]::IsNullOrWhiteSpace($sshHost)) { throw 'No SSH host configured. Set it in the Folder settings.' }
+                $dirs = @($models | Where-Object { $_.active } | ForEach-Object { $_.dir } | Sort-Object -Unique)
+                # check every dir in one ssh command per dir
+                $remoteFiles = @{}
+                foreach ($d in $dirs) {
+                    $result = & ssh -o StrictHostKeyChecking=no -o ConnectTimeout=10 $sshHost "ls -1 '$d' 2>/dev/null || echo __DIR_NOT_FOUND__" 2>$null
+                    if ($LASTEXITCODE -ne 0) { $remoteFiles[$d] = $null; continue }
+                    $lines = @($result | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -ne '__DIR_NOT_FOUND__' })
+                    $remoteFiles[$d] = $lines
+                }
+                foreach ($m in $models) {
+                    if ($m.active -and $remoteFiles.ContainsKey($m.dir) -and $remoteFiles[$m.dir] -ne $null) {
+                        $fn = [System.IO.Path]::GetFileName($m.filename)
+                        $m['sshStatus'] = if ($fn -and $remoteFiles[$m.dir] -contains $fn) { 'present' } else { 'missing' }
+                    } else {
+                        $m['sshStatus'] = 'unknown'
+                    }
+                }
+                Send-Json $ctx @{ models = $models; sshHost = $sshHost }
+            }
+            '/api/ssh-install' {
+                $name = [string]$body['script']
+                $p = Resolve-ScriptPath $name
+                $sshHost = Get-SavedSshHost
+                if ([string]::IsNullOrWhiteSpace($sshHost)) { throw 'No SSH host configured. Set it in the Folder settings.' }
+                # find the cd path from the script to know the remote workspace
+                $scriptText = Get-ScriptText $p
+                $cdMatch = [regex]::Match($scriptText, '^cd\s+(\S+)', [System.Text.RegularExpressions.RegexOptions]::Multiline)
+                $remoteDir = if ($cdMatch.Success) { $cdMatch.Groups[1].Value } else { '/workspace/ComfyUI' }
+                # scp the script to the server, then run it
+                $output = New-Object System.Collections.Generic.List[string]
+                $fileName = [System.IO.Path]::GetFileName($name)
+                $scp = & scp -o StrictHostKeyChecking=no -o ConnectTimeout=15 $p "$sshHost`:$remoteDir/run_$fileName" 2>&1
+                $outLines = @($scp | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+                foreach ($l in $outLines) { $output.Add($l) }
+                if ($LASTEXITCODE -ne 0) { throw "SCP failed. Check your SSH connection and host." }
+                $run = & ssh -o StrictHostKeyChecking=no -o ConnectTimeout=15 $sshHost "cd '$remoteDir' && bash 'run_$fileName'" 2>&1
+                $outLines2 = @($run | ForEach-Object { [string]$_ } | Where-Object { $_ -ne '' })
+                foreach ($l in $outLines2) { $output.Add($l) }
+                Add-Log "SSH install completed for $name on $sshHost"
+                Send-Json $ctx @{ ok = ($LASTEXITCODE -eq 0); output = $output; logText = (Get-LogTailText) }
             }
             '/api/models' {
                 $name = [string]$req.QueryString['script']
