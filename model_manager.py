@@ -397,19 +397,33 @@ def log_tail_text():
 
 def load_settings():
     if not os.path.isfile(SETTINGS_FILE):
-        return ''
+        return {}
     try:
         with open(SETTINGS_FILE, 'r', encoding='utf-8-sig') as fh:
-            data = json.load(fh)
-        return str(data.get('scriptsDir', '') or '')
+            return json.load(fh)
     except Exception as exc:
         print('Could not read {0}: {1}'.format(SETTINGS_FILE, exc), flush=True)
-        return ''
+        return {}
 
 
-def save_settings(directory):
+def save_settings(scripts_dir='', ssh_host=''):
+    data = {}
+    if scripts_dir:
+        data['scriptsDir'] = scripts_dir
+    if ssh_host:
+        data['sshHost'] = ssh_host
     with open(SETTINGS_FILE, 'w', encoding='utf-8', newline='') as fh:
-        json.dump({'scriptsDir': directory}, fh, indent=4)
+        json.dump(data, fh, indent=4)
+
+
+def get_saved_scripts_dir():
+    s = load_settings()
+    return str(s.get('scriptsDir', '') or '')
+
+
+def get_saved_ssh_host():
+    s = load_settings()
+    return str(s.get('sshHost', '') or '')
 
 
 def resolve_scripts_dir(cli_dir):
@@ -417,7 +431,7 @@ def resolve_scripts_dir(cli_dir):
     if cli_dir:
         return os.path.abspath(cli_dir), 'parameter'
     own = APP_DIR
-    saved = load_settings()
+    saved = get_saved_scripts_dir()
     if saved and os.path.isdir(saved):
         return saved, 'config'
     if saved:
@@ -899,11 +913,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   .b-new:hover{text-decoration:underline}
   .b-unknown{background:#f3f4f6;color:#6b7280}
   .b-missing{background:#fee2e2;color:#b91c1c}
-  .b-gh{background:#e5e7eb;color:#1f2937}
   .b-dash{color:var(--muted)}
   a{color:var(--accent);text-decoration:none}
   a:hover{text-decoration:underline}
   .empty{color:var(--muted);padding:26px;text-align:center}
+  #menuView{padding:10px 0}
+  .script-card{display:inline-block;width:220px;margin:8px;padding:14px 16px;background:var(--surface);border:1px solid var(--border);border-radius:8px;cursor:pointer;vertical-align:top;transition:box-shadow .12s}
+  .script-card:hover{border-color:var(--accent);box-shadow:0 2px 8px rgba(0,0,0,.08)}
+  .script-card .sc-name{font-weight:600;font-size:14px}
+  .script-card .sc-hint{color:var(--muted);font-size:12px;margin-top:4px}
+  .ssh-ok{color:#16a34a;font-weight:600;font-size:14px}
+  .ssh-miss{color:#dc2626;font-weight:600;font-size:14px}
+  .ssh-unk{color:var(--muted);font-size:12px}
   details.log{margin:10px 18px 20px;color:var(--muted);font-size:12px}
   details.log pre{white-space:pre-wrap;margin:6px 0 0;max-height:180px;overflow:auto;font-family:Consolas,monospace}
   .modal{position:fixed;inset:0;background:rgba(15,18,22,.45);display:flex;align-items:center;justify-content:center;z-index:10}
@@ -925,6 +946,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 <header>
   <h1>Model Manager</h1>
   <span class="hint" id="hint">loading…</span>
+  <button class="btn" id="btnBack" style="display:none">← Scripts</button>
   <button class="btn" id="btnFolder" style="margin-left:auto">Folder</button>
   <select id="scriptSel"></select>
 </header>
@@ -932,20 +954,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   <button class="btn" id="btnCheck">Check new versions</button>
   <button class="btn" id="btnAdd">Add model</button>
   <button class="btn" id="btnSort"></button>
+  <button class="btn" id="btnSshCheck" title="Check which files exist on the server via SSH">SSH check</button>
+  <button class="btn" id="btnSshInstall" title="Upload and run the script on the server to install missing files">Install missing</button>
   <button class="btn" id="btnSave" style="margin-left:auto">Save to git</button>
 </div>
 <div class="warnings" id="warnings"></div>
-<main><table id="tbl">
-  <thead><tr><th>Source</th><th>Model / description</th><th>Target dir</th><th>Version</th><th>Link</th><th></th></tr></thead>
+<main>
+<div id="menuView" style="display:none">
+  <div id="scriptList"></div>
+</div>
+<table id="tbl">
+  <thead><tr><th>Source</th><th>Model / description</th><th>Target dir</th><th>On server</th><th>Version</th><th>Link</th><th></th></tr></thead>
   <tbody id="tbody"></tbody>
-</table></main>
+</table>
+</main>
 <details class="log"><summary>Server log</summary><pre id="log"></pre></details>
 
 <div class="modal hidden" id="modal">
   <div class="modal-card">
     <h3>Add model to <span id="addScript"></span></h3>
     <label>Source URL (Civitai or HuggingFace)</label>
-    <input id="addUrl" placeholder="civitai.com/models/…  |  huggingface.co/…  |  hf://…  |  github.com/…">
+    <input id="addUrl" placeholder="https://civitai.com/models/…  |  https://huggingface.co/…  |  hf://…">
     <button class="btn" id="btnResolve">Resolve</button>
     <div class="preview" id="resolveOut"></div>
     <label>Target dir</label>
@@ -971,6 +1000,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <p class="hint-text" id="curDir"></p>
     <label>Folder containing your *.sh provision scripts</label>
     <input id="newDir" placeholder="E:\path\to\your\provision-scripts">
+    <label>SSH host (for server sync)</label>
+    <input id="newSshHost" placeholder="user@host or user@host:port">
     <div class="modal-actions">
       <button class="btn" id="btnDirCancel">Cancel</button>
       <button class="btn primary" id="btnDirSave">Save</button>
@@ -989,6 +1020,7 @@ let currentScript = null;
 let resolveResult = null;
 let chosenFile = null;
 let scriptsDir = '';
+let sshHost = '';
 
 function esc(s){
   let t = String(s == null ? '' : s);
@@ -1028,7 +1060,6 @@ function entryTitle(m){
     if (m.kind === 'civitai-model') return 'civitai model ' + ((m.ids && m.ids.modelId) || '');
     return 'civitai version ' + ((m.ids && m.ids.versionId) || '');
   }
-  if (m.source === 'github') return m.name || m.description || (m.ids && m.ids.repo || 'custom node');
   return m.description || m.filename || (m.repo ? m.repo + (m.path ? '/' + m.path : '') : '');
 }
 
@@ -1037,6 +1068,14 @@ function badge(cls, text, href){
   return href
     ? '<a class="badge ' + cls + '" href="' + esc(href) + '" target="_blank" rel="noopener">' + inner + '</a>'
     : '<span class="badge ' + cls + '">' + inner + '</span>';
+}
+
+function sshStatusIcon(m){
+  if (!sshHost) return '';
+  const st = m.sshStatus;
+  if (st === 'present') return '<span class="ssh-ok">✓</span>';
+  if (st === 'missing') return '<span class="ssh-miss">✗</span>';
+  return '<span class="ssh-unk">—</span>';
 }
 
 function versionCell(m){
@@ -1069,13 +1108,41 @@ function sortedModels(){
   return arr;
 }
 
+function showScriptsMenu(scripts){
+  const main = document.querySelector('main');
+  const tbl = document.getElementById('tbl');
+  tbl.style.display = 'none';
+  document.getElementById('menuView').style.display = 'block';
+  const list = document.getElementById('scriptList');
+  list.innerHTML = scripts.map(s =>
+    '<div class="script-card" data-script="' + esc(s) + '">' +
+      '<div class="sc-name">' + esc(s) + '</div>' +
+      '<div class="sc-hint">click to manage models</div>' +
+    '</div>'
+  ).join('');
+  document.getElementById('tbl').style.display = 'none';
+  document.querySelector('.toolbar').style.display = 'none';
+  document.getElementById('hint').textContent = 'Select a script to manage';
+}
+
+function enterScript(script){
+  document.getElementById('menuView').style.display = 'none';
+  document.getElementById('tbl').style.display = '';
+  document.querySelector('.toolbar').style.display = '';
+  document.getElementById('btnBack').style.display = '';
+  document.getElementById('scriptSel').value = script;
+  currentScript = script;
+  loadModels(script).catch(showErr);
+  $('#btnCheck').click();   // auto version check when entering a script
+}
+
 function render(){
   const tbody = $('#tbody');
   if (!models.length){
-    tbody.innerHTML = '<tr><td colspan="6"><div class="empty">No model download calls found in this script.</div></td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7"><div class="empty">No model download calls found in this script.</div></td></tr>';
   } else {
     tbody.innerHTML = sortedModels().map(m => {
-      const src = m.source === 'civitai' ? badge('b-civ','Civitai') : m.source === 'github' ? badge('b-gh','GitHub') : badge('b-hf','HF');
+      const src = m.source === 'civitai' ? badge('b-civ','Civitai') : badge('b-hf','HF');
       const off = m.active ? '' : badge('b-off','off');
       let line1 = esc(entryTitle(m));
       let line2 = '';
@@ -1093,6 +1160,7 @@ function render(){
         + '<td>' + src + off + '</td>'
         + '<td><div>' + line1 + '</div>' + line2 + '</td>'
         + '<td class="mono dir-cell" data-ls="' + m.lineStart + '" data-le="' + m.lineEnd + '" title="Click to edit target dir" style="cursor:pointer;text-decoration:underline dotted transparent;text-underline-offset:3px">' + esc(m.dir || '') + '</td>'
+        + '<td style="text-align:center">' + sshStatusIcon(m) + '</td>'
         + '<td>' + versionCell(m) + '</td>'
         + '<td>' + link + '</td>'
         + '<td style="white-space:nowrap">' + toggle + del + '</td>'
@@ -1167,6 +1235,7 @@ async function init(){
   const sel = $('#scriptSel');
   sel.innerHTML = (S.scripts || []).map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
   scriptsDir = S.scriptsDir || '';
+  sshHost = S.sshHost || '';
   $('#btnFolder').title = scriptsDir || 'Set the scripts folder';
   $('#log').textContent = S.logText || '';
   if (!(S.scripts || []).length){
@@ -1175,9 +1244,9 @@ async function init(){
       : 'no *.sh scripts found in ' + 'the scripts folder';
     return;
   }
+  // show scripts menu — user clicks a card to enter a script
+  showScriptsMenu(S.scripts);
   sel.addEventListener('change', () => loadModels(sel.value).catch(showErr));
-  await loadModels(sel.value).catch(showErr);
-  $('#btnCheck').click();   // automatic version check at startup
 }
 
 function refreshSortBtn(){
@@ -1190,9 +1259,24 @@ $('#btnSort').addEventListener('click', () => {
 });
 refreshSortBtn();
 
+$('#btnBack').addEventListener('click', () => {
+  document.getElementById('menuView').style.display = '';
+  document.getElementById('tbl').style.display = 'none';
+  document.querySelector('.toolbar').style.display = 'none';
+  document.getElementById('btnBack').style.display = 'none';
+  $('#hint').textContent = 'Select a script to manage';
+});
+
+document.getElementById('scriptList').addEventListener('click', ev => {
+  const card = ev.target.closest('.script-card');
+  if (!card) return;
+  enterScript(card.dataset.script);
+});
+
 $('#btnFolder').addEventListener('click', () => {
   $('#curDir').textContent = scriptsDir ? 'Current: ' + scriptsDir : 'No folder configured.';
   $('#newDir').value = scriptsDir;
+  $('#newSshHost').value = sshHost;
   $('#dirError').textContent = '';
   $('#dirModal').classList.remove('hidden');
   $('#newDir').focus();
@@ -1201,12 +1285,18 @@ $('#btnDirCancel').addEventListener('click', () => $('#dirModal').classList.add(
 
 $('#btnDirSave').addEventListener('click', async () => {
   const dir = $('#newDir').value.trim();
+  const newSsh = $('#newSshHost').value.trim();
   $('#dirError').textContent = '';
   if (!dir){ $('#dirError').textContent = 'Enter a folder path.'; return; }
   try {
     const r = await api('/api/set-dir', {method:'POST', body:{dir: dir}});
     scriptsDir = r.scriptsDir || dir;
     $('#btnFolder').title = scriptsDir;
+    // save SSH host separately
+    if (newSsh !== sshHost){
+      const sr = await api('/api/ssh-save', {method:'POST', body:{sshHost: newSsh}});
+      sshHost = sr.sshHost || newSsh;
+    }
     $('#dirModal').classList.add('hidden');
     const sel = $('#scriptSel');
     sel.innerHTML = (r.scripts || []).map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
@@ -1264,6 +1354,37 @@ $('#tbody').addEventListener('click', async ev => {
   } catch (e){ showErr(e); }
 });
 
+$('#btnSshCheck').addEventListener('click', async () => {
+  if (!currentScript) return;
+  const btn = $('#btnSshCheck');
+  btn.disabled = true; const old = btn.textContent; btn.textContent = 'Checking…';
+  try {
+    const r = await api('/api/ssh-check', {method:'POST', body:{script: currentScript}});
+    models = r.models || [];
+    render();
+    $('#hint').textContent = 'SSH check done — ✓ present, ✗ missing';
+  } catch (e){ showErr(e); }
+  btn.disabled = false; btn.textContent = old;
+});
+
+$('#btnSshInstall').addEventListener('click', async () => {
+  if (!currentScript) return;
+  if (!confirm('Upload and run the script on the SSH server to install missing models? This may take a while.')) return;
+  const btn = $('#btnSshInstall');
+  btn.disabled = true; const old = btn.textContent; btn.textContent = 'Installing…';
+  try {
+    const r = await api('/api/ssh-install', {method:'POST', body:{script: currentScript}});
+    document.querySelector('details.log').open = true;
+    if (r.logText) $('#log').textContent = r.logText;
+    // re-check after install
+    const r2 = await api('/api/ssh-check', {method:'POST', body:{script: currentScript}});
+    models = r2.models || [];
+    render();
+    $('#hint').textContent = r.ok ? 'Install completed' : 'Install had errors — see log';
+  } catch (e){ showErr(e); }
+  btn.disabled = false; btn.textContent = old;
+});
+
 $('#btnSave').addEventListener('click', async () => {
   if (!currentScript) return;
   const btn = $('#btnSave');
@@ -1309,10 +1430,6 @@ $('#btnResolve').addEventListener('click', async () => {
         html += '<div class="pv-line"><span class="pv-label">File</span><br><span class="mono">' + esc(resolveResult.fileName) + '</span>'
           + (resolveResult.sizeKB ? ' · ' + fmtSize(resolveResult.sizeKB) : '') + '</div>';
       }
-    } else if (resolveResult.kind === 'custom-node'){
-      html += '<div class="pv-line"><span class="pv-label">GitHub repo</span><br><span class="mono">' + esc(resolveResult.url) + '</span></div>';
-      html += '<div class="pv-line"><span class="pv-label">Folder</span><br>' + esc(resolveResult.repoName) + '</div>';
-      $('#addDir').value = './custom_nodes';
     } else {
       html += '<div class="pv-line"><span class="pv-label">HF repo</span><br><span class="mono">' + esc(resolveResult.repo) + '</span></div>';
       if (resolveResult.path){
@@ -1345,7 +1462,7 @@ $('#btnInsert').addEventListener('click', async () => {
   const desc = $('#addDesc').value.trim();
   $('#addError').textContent = '';
   if (!resolveResult){ $('#addError').textContent = 'Resolve the URL first.'; return; }
-  if (resolveResult.kind !== 'custom-node' && !dir){ $('#addError').textContent = 'Target dir is required.'; return; }
+  if (!dir){ $('#addError').textContent = 'Target dir is required.'; return; }
   if (resolveResult.kind === 'hf' && !chosenFile){ $('#addError').textContent = 'Pick a file in the repo.'; return; }
   const btn = $('#btnInsert');
   btn.disabled = true;
@@ -1439,7 +1556,9 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'GET' and path == '/api/state':
             scripts, dir_error = list_scripts(STATE.scripts_dir)
             return {'scripts': scripts, 'current': None,
-                    'scriptsDir': STATE.scripts_dir, 'dirError': dir_error,
+                    'scriptsDir': STATE.scripts_dir,
+                    'sshHost': get_saved_ssh_host(),
+                    'dirError': dir_error,
                     'logText': log_tail_text()}
 
         if method == 'POST' and path == '/api/set-dir':
@@ -1452,7 +1571,8 @@ class Handler(BaseHTTPRequestHandler):
             scripts, list_error = list_scripts(full)
             if list_error:
                 raise ValueError('Cannot list scripts in {0}: {1}'.format(full, list_error))
-            save_settings(full)
+            old_ssh = get_saved_ssh_host()
+            save_settings(scripts_dir=full, ssh_host=old_ssh)
             STATE.scripts_dir = full
             STATE.civitai_cache = {}
             STATE.backed_up = set()
@@ -1460,6 +1580,78 @@ class Handler(BaseHTTPRequestHandler):
                 full, len(scripts), '' if len(scripts) == 1 else 's'))
             return {'ok': True, 'scripts': scripts, 'scriptsDir': full,
                     'logText': log_tail_text()}
+
+        if method == 'POST' and path == '/api/ssh-save':
+            host = str(body.get('sshHost', '') or '').strip()
+            old_dir = get_saved_scripts_dir()
+            save_settings(scripts_dir=old_dir, ssh_host=host)
+            add_log("SSH host set to '{0}'".format(host))
+            return {'ok': True, 'sshHost': host, 'logText': log_tail_text()}
+
+        if method == 'POST' and path == '/api/ssh-check':
+            name = str(body.get('script', ''))
+            path_full = resolve_script_path(name)
+            models, _ = parse_script(path_full)
+            ssh_host = get_saved_ssh_host()
+            if not ssh_host:
+                raise ValueError('No SSH host configured. Set it in the Folder settings.')
+            dirs = sorted(set(m['dir'] for m in models if m['active']))
+            remote_files = {}
+            for d in dirs:
+                import subprocess
+                try:
+                    proc = subprocess.run(
+                        ['ssh', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=10',
+                         ssh_host, "ls -1 '{0}' 2>/dev/null || echo __DIR_NOT_FOUND__".format(d)],
+                        capture_output=True, timeout=60)
+                    if proc.returncode != 0:
+                        remote_files[d] = None
+                        continue
+                    lines = [l.strip() for l in proc.stdout.decode('utf-8', 'replace').splitlines()
+                             if l.strip() and l.strip() != '__DIR_NOT_FOUND__']
+                    remote_files[d] = lines
+                except Exception as exc:
+                    add_log('SSH check failed for {0}: {1}'.format(d, exc))
+                    remote_files[d] = None
+            for m in models:
+                if m['active'] and m['dir'] in remote_files and remote_files[m['dir']] is not None:
+                    fn = os.path.basename(m.get('filename') or '')
+                    m['sshStatus'] = 'present' if fn and fn in remote_files[m['dir']] else 'missing'
+                else:
+                    m['sshStatus'] = 'unknown'
+            return {'models': models, 'sshHost': ssh_host}
+
+        if method == 'POST' and path == '/api/ssh-install':
+            name = str(body.get('script', ''))
+            path_full = resolve_script_path(name)
+            ssh_host = get_saved_ssh_host()
+            if not ssh_host:
+                raise ValueError('No SSH host configured. Set it in the Folder settings.')
+            # extract the cd path from the script
+            script_text = read_script_text(path_full)
+            cd_m = re.search(r'^cd\s+(\S+)', script_text, re.MULTILINE)
+            remote_dir = cd_m.group(1) if cd_m else '/workspace/ComfyUI'
+            import subprocess
+            output = []
+            file_name = os.path.basename(name)
+            # scp the script
+            scp_proc = subprocess.run(
+                ['scp', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=15',
+                 path_full, '{0}:{1}/run_{2}'.format(ssh_host, remote_dir, file_name)],
+                capture_output=True, timeout=120)
+            out_lines = [l.strip() for l in (scp_proc.stdout + scp_proc.stderr).decode('utf-8', 'replace').splitlines() if l.strip()]
+            output.extend(out_lines)
+            if scp_proc.returncode != 0:
+                raise ValueError('SCP failed. Check your SSH connection and host.')
+            # run the script on the server
+            run_proc = subprocess.run(
+                ['ssh', '-o', 'StrictHostKeyChecking=no', '-o', 'ConnectTimeout=15',
+                 ssh_host, "cd '{0}' && bash 'run_{1}'".format(remote_dir, file_name)],
+                capture_output=True, timeout=600)
+            out_lines2 = [l.strip() for l in (run_proc.stdout + run_proc.stderr).decode('utf-8', 'replace').splitlines() if l.strip()]
+            output.extend(out_lines2)
+            add_log('SSH install completed for {0} on {1}'.format(name, ssh_host))
+            return {'ok': True, 'output': output, 'logText': log_tail_text()}
 
         if method == 'GET' and path == '/api/models':
             name = query.get('script', '')

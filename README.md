@@ -4,14 +4,8 @@ A local web UI that turns your bash **provision scripts** from a wall of shell l
 clickable table of models — with Civitai version checks, one-click add/delete, and git-based
 sync to your Vast.ai server over SSH.
 
-Two interchangeable implementations of the same tool:
-
-- **`model_manager.py`** — Python 3.8+, standard library only (no pip packages), runs on
-  Windows, Linux and macOS. Recommended.
-- `model_manager.ps1` — the original single-file PowerShell 5.1 version for Windows.
-
-Both speak the identical REST API and serve the identical web UI, and both read the same
-`model_manager_settings.json`.
+**`model_manager.py`** — Python 3.8+, standard library only (no pip packages), runs on
+Windows, Linux and macOS.
 
 ![Model Manager UI](docs/screenshot.png)
 
@@ -163,7 +157,7 @@ The UI opens at `http://localhost:8766` (the port auto-increments if taken). Use
 --scripts-dir <path>   # manage scripts in another folder
 ```
 
-The PowerShell version takes the equivalent parameters (`-Port`, `-NoBrowser`, `-ScriptsDir`).
+
 
 ### Scripts folder config
 
@@ -179,8 +173,7 @@ Precedence: `--scripts-dir` parameter > `model_manager_settings.json` > folder o
 
 ### Requirements
 
-- `model_manager.py`: Python 3.8+ — standard library only, nothing to install
-- `model_manager.ps1`: Windows PowerShell 5.1 or 7
+- Python 3.8+ — standard library only, nothing to install
 - git (for the **Save to git** button)
 - optional: `CIVITAI_TOKEN` environment variable — sent as a Bearer token to reduce
   Civitai API rate limiting during version checks
