@@ -34,6 +34,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -61,7 +62,7 @@ RE_CIV_FLAG = re.compile(r'^civitai\s+download\s+--version\s+(\d+)\s+--out-dir\s
 RE_CIV_MODEL = re.compile(r'^civitai\s+download\s+--model\s+(\d+)\s+--out-dir\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
 RE_CIV_BARE = re.compile(r'^civitai\s+download\s+(\d+)\s+--out-dir\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
 RE_HF_DOWNLOAD_A = re.compile(r'^hf\s+download\s+(?:hf://)?([\w.-]+/[\w.-]+)(?:/([^\s#]+?))?\s+--local-dir\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
-RE_HF_DOWNLOAD_B = re.compile(r'^hf\s+download\s+([\w.-]+/[\w.-]+)\s+([^/\s"\'$]+)\s+--local-dir\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
+RE_HF_DOWNLOAD_B = re.compile(r'^hf\s+download\s+([\w.-]+/[\w.-]+)\s+([^\s"\'$]+)\s+--local-dir\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
 RE_DOWNLOAD_HF = re.compile(r'^download_hf\s+(?:hf://)?([\w.-]+/[\w.-]+)(?:/([^\s#]+?))?\s+([^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
 RE_WGET = re.compile(r'^wget\s+-P\s+([^\s#]+)\s+(https://huggingface\.co/[^\s#]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
 RE_HF_FILE_ARGS = re.compile(r'^download_hf_file\s+([^\s"\'$]+)\s+([^\s"\'$]+)\s+([^\s"\'$]+)(?:\s*\|\|[^#]*)?(?:\s+#\s*(.+?))?\s*$')
@@ -284,13 +285,14 @@ def parse_script(path):
             continue
         m = RE_HF_DOWNLOAD_B.match(work)
         if m:
-            repo, file_name, directory, desc = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+            repo, remote_path, directory, desc = m.group(1), m.group(2), m.group(3), m.group(4) or ''
+            file_name = remote_path.rsplit('/', 1)[-1]
             if not desc.strip() and active:
                 desc = adjacent_comment(lines, line_no)
             models.append(make_entry(
                 line_no, block_end, active, 'hf', 'hf-file', 'hf_download',
                 {}, directory, desc, 'https://huggingface.co/' + repo,
-                repo=repo, path=file_name, filename=file_name))
+                repo=repo, path=remote_path, filename=file_name))
             continue
 
         # --- download_hf helper (uri + local dir) ---
@@ -1753,15 +1755,14 @@ class Handler(BaseHTTPRequestHandler):
                 file_name = str(resolved['fileName']) or os.path.basename(hf_path)
                 dest = directory.rstrip('/') + '/' + file_name
                 safe_name = safe_echo_text(file_name) or 'huggingface file'
-                # Standalone comment above the block survives re-parse as the
-                # entry description; the last line carries the tolerance wrapper.
+                # The standalone comment is used as the entry description.
                 new_lines = []
                 if desc:
                     new_lines.append('# {0}'.format(desc))
-                new_lines += ['download_hf_file \\',
-                              '  {0} \\'.format(repo),
-                              '  {0} \\'.format(hf_path),
-                              "  {0} || echo '[provision] download failed: {1}, continuing' >&2".format(dest, safe_name)]
+                new_lines.append(
+                    'hf download {0} {1} --local-dir {2} || '
+                    "echo '[provision] download failed: {3}, continuing' >&2".format(
+                        shlex.quote(repo), shlex.quote(hf_path), shlex.quote(directory), safe_name))
                 entry = {'source': 'hf', 'kind': 'hf-file', 'ids': {},
                          'dir': directory, 'description': desc,
                          'url': 'https://huggingface.co/' + repo,

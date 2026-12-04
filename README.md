@@ -123,11 +123,7 @@ A minimal importable script looks like this:
 set -euo pipefail
 cd /workspace/ComfyUI
 
-civitai download --version 2540896 --out-dir ./models/diffusion_models # main checkpoint
-download_hf_file \
-  Comfy-Org/Wan_2.1_ComfyUI_repackaged \
-  split_files/vae/wan_2.1_vae.safetensors \
-  ./models/vae/wan_2.1_vae.safetensors
+hf download Comfy-Org/Wan_2.1_ComfyUI_repackaged split_files/vae/wan_2.1_vae.safetensors --local-dir ./models/vae
 # civitai download --version 2668710 --out-dir ./models/diffusion_models  # imported as "off"
 ```
 
